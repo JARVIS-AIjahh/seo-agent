@@ -333,12 +333,37 @@ def select_tags(scores: list[dict[str, Any]], existing_tags: list[str],
             if _try(rec["keyword"]):
                 detail["from_pool"] += 1
             break
+    # Channel core tags next: the channel's proven generic tags
+    # (config core_tags) get budget priority over long-tail pool
+    # phrases. They still obey every rule — pool membership, the
+    # VS floor, relevance, blocklist, budget — core status only
+    # changes the order they are tried in. (Live lesson, Geometry
+    # Class 26: a budget filled with low-volume long-tail phrases
+    # squeezed out the channel's biggest tags entirely.)
+    core_norms: set[str] = set()
+    if cfg is not None:
+        core_norms = {_norm(str(t)) for t in cfg.get("core_tags") or []}
+    if core_norms:
+        detail["from_core"] = 0
+        for rec in ordered:
+            if rec["keyword_norm"] not in core_norms:
+                continue
+            if rec["viral_score"] < MIN_TAG_VS:
+                detail["skipped_very_weak"] += 1
+                continue
+            if _try(rec["keyword"]):
+                detail["from_pool"] += 1
+                detail["from_core"] += 1
     for rec in ordered:
         if rec["viral_score"] < MIN_TAG_VS:
             detail["skipped_very_weak"] += 1
             continue
         if _try(rec["keyword"]):
             detail["from_pool"] += 1
+    if core_norms:  # core legacy tags fill before other legacy tags
+        existing_tags = sorted(
+            existing_tags,
+            key=lambda t: 0 if _norm(t) in core_norms else 1)
     for tag in existing_tags:  # legacy tags fill the remaining budget
         if _try(tag):
             detail["from_existing"] += 1
@@ -415,11 +440,15 @@ def build_description(topic_row: Optional[dict], topic: str,
             + (f" by {teacher}" if teacher else "")
             + " for competitive exams. Concepts, shortcut tricks and"
               " exam-level questions, explained step by step in Hindi.")
-    bullets = [display_case(rec["keyword_norm"], casing)
-               for rec in ordered[:6]]
+    # Bullets and the topics line come from the pack's FINAL tags —
+    # never from raw scores: the raw pool contains high-scoring junk
+    # the tag selector correctly rejects (e.g. "geometry dash" rode
+    # the topic token to a high relevance score), and the description
+    # must not advertise what the tags refused to carry.
+    bullets = [display_case(_norm(t), casing) for t in tags[:6]]
     topics_line = ("🔑 Topics covered: "
-                   + ", ".join(rec["keyword"] for rec in ordered[:10])
-                   if ordered else "")
+                   + ", ".join(tags[:10])
+                   if tags else "")
     boilerplate = (cfg.get("seo", {}).get("description_boilerplate")
                    or (f"Subscribe to {cfg.get('channel_name')} for daily "
                        f"{cfg.get('niche')} classes"
@@ -622,6 +651,12 @@ class PackAuditor:
             if reason:
                 add("blocked_tag",
                     f"tag {tag!r} is excluded: {reason}")
+        description_l = description.lower()
+        for term in (ctx.cfg.get("tag_blocklist") or []):
+            if str(term).lower() in description_l:
+                add("blocked_tag",
+                    f"blocklisted term {term!r} appears in the "
+                    "description")
 
         # -- relevance vs the detected topic ---------------------------------
         # Step 4's own deterministic relevance (the shared definition,
@@ -972,7 +1007,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         prog="generator",
         description="Step 5 — SEO Generator + Quality Auditor "
                     "(DESIGN-CHATGPT-v2.md §1.6/§1.7)")
-    parser.add_argument("--channel", default="gagan_fan_club",
+    parser.add_argument("--channel", default="example_channel",
                         help="channel key (config file name in config/channels/)")
     parser.add_argument("--db", default=None,
                         help="override SQLite database path")

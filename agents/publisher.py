@@ -46,6 +46,7 @@ import hashlib
 import json
 import sqlite3
 import sys
+import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional, Protocol
@@ -344,6 +345,24 @@ def verify_applied(resource: Optional[dict[str, Any]], pack: dict[str, Any],
     return diffs
 
 
+def _verify_with_retry(service: "PublishService", video_id: str,
+                       verify) -> list[str]:
+    """Re-read + verify, retrying through YouTube's read-after-write
+    lag: a videos.list issued right after a successful update can
+    return the pre-update state for a minute or more (proven live
+    2026-12-01 on pNjPiDOA50k — the update had succeeded while the
+    first verification read still showed the old title and tags,
+    and a fresh read ~3 minutes later matched the pack exactly).
+    Only a mismatch that survives every retry is a real failure."""
+    diffs = verify(service.get_video_resource(video_id))
+    for delay in (30, 60, 120):
+        if not diffs:
+            return diffs
+        time.sleep(delay)
+        diffs = verify(service.get_video_resource(video_id))
+    return diffs
+
+
 def verify_restored(resource: Optional[dict[str, Any]],
                     snapshot_resource: dict[str, Any]) -> list[str]:
     """Diff a re-fetched resource against a rollback snapshot."""
@@ -476,8 +495,9 @@ class Step6Pipeline:
 
         try:
             service.update_video_resource(updated)
-            fresh = service.get_video_resource(video_id)
-            diffs = verify_applied(fresh, pack, resource)
+            diffs = _verify_with_retry(
+                service, video_id,
+                lambda fresh: verify_applied(fresh, pack, resource))
         except Exception as exc:  # API failure mid-apply
             self.pub_store.save_run(
                 job, pack["id"], "apply", "failed",
@@ -551,8 +571,9 @@ class Step6Pipeline:
                    "status": copy.deepcopy(target.get("status") or {})}
         try:
             service.update_video_resource(restore)
-            fresh = service.get_video_resource(video_id)
-            diffs = verify_restored(fresh, target)
+            diffs = _verify_with_retry(
+                service, video_id,
+                lambda fresh: verify_restored(fresh, target))
         except Exception as exc:
             self.pub_store.save_run(
                 job, snapshot["pack_id"], "rollback", "failed",

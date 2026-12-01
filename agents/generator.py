@@ -228,7 +228,27 @@ def _sorted_scores(scores: list[dict[str, Any]]) -> list[dict[str, Any]]:
 
 def _tag_ok(tag: str) -> bool:
     return (0 < len(tag) <= MAX_SINGLE_TAG_CHARS
-            and not any(c in tag for c in INVALID_TAG_CHARS))
+            and not any(c in tag for c in INVALID_TAG_CHARS)
+            and tag[-1].isalnum())
+
+
+def _block_reason(keyword_norm: str, cfg: dict[str, Any],
+                  teacher: Optional[str]) -> Optional[str]:
+    """Hard exclusions shared by the Generator and the Auditor:
+    the channel's tag_blocklist (known off-topic collisions, e.g. a
+    game franchise that shares the topic's name — 'geometry dash'
+    rides the topic token, so relevance alone cannot catch it) and
+    a tag naming a teacher other than this channel's own."""
+    for bad in cfg.get("tag_blocklist") or []:
+        bad_norm = _norm(str(bad))
+        if bad_norm and bad_norm in keyword_norm:
+            return f"matches tag_blocklist entry {bad!r}"
+    tokens = keyword_norm.split()
+    if "sir" in tokens:
+        teacher_tokens = (_norm(teacher) or "").split()
+        if not any(t in tokens for t in teacher_tokens):
+            return "names a teacher other than this channel's teacher"
+    return None
 
 
 def _relevance_context(topic: str, cfg: dict[str, Any],
@@ -252,7 +272,9 @@ def _is_irrelevant(keyword_norm: str, rel_ctx: ScoreContext) -> bool:
 
 def select_tags(scores: list[dict[str, Any]], existing_tags: list[str],
                 topic: str, max_chars: int,
-                rel_ctx: Optional[ScoreContext] = None
+                rel_ctx: Optional[ScoreContext] = None,
+                cfg: Optional[dict[str, Any]] = None,
+                teacher: Optional[str] = None
                 ) -> tuple[list[str], dict]:
     """Pack the tag budget: scored pool first (VS order), then the
     video's existing tags fill what is left. Returns (tags, detail).
@@ -275,7 +297,7 @@ def select_tags(scores: list[dict[str, Any]], existing_tags: list[str],
     """
     detail: dict[str, Any] = {"from_pool": 0, "from_existing": 0,
                               "skipped_very_weak": 0, "skipped_unfit": 0,
-                              "skipped_irrelevant": 0}
+                              "skipped_irrelevant": 0, "skipped_blocked": 0}
     chosen: list[str] = []
     used: set[str] = set()
     total = 0
@@ -288,6 +310,9 @@ def select_tags(scores: list[dict[str, Any]], existing_tags: list[str],
             return False
         if rel_ctx is not None and _is_irrelevant(norm, rel_ctx):
             detail["skipped_irrelevant"] += 1
+            return False
+        if cfg is not None and _block_reason(norm, cfg, teacher):
+            detail["skipped_blocked"] += 1
             return False
         # YouTube's real counting: the tag, +2 when it contains a
         # space (it gets quoted), +1 for the joining comma.
@@ -457,7 +482,8 @@ class SeoGenerator:
             or parse_title_format(video.get("title")).teacher
         rel_ctx = _relevance_context(topic, self.cfg, teacher)
         tags, tag_detail = select_tags(scores, existing_tags, topic,
-                                       max_tag_chars, rel_ctx=rel_ctx)
+                                       max_tag_chars, rel_ctx=rel_ctx,
+                                       cfg=self.cfg, teacher=teacher)
         title = build_title(video.get("title"), topic_row, topic,
                             scores, self.cfg)
         description = build_description(topic_row, topic, scores, tags,
@@ -579,11 +605,23 @@ class PackAuditor:
         for tag in tags:
             norm = _norm(tag)
             for name in sorted(competitor_names):
-                if norm == name or name in norm or norm in name:
+                # 'norm in name' alone is too weak for a one-word
+                # generic tag ('maths' sits inside half the channel
+                # names on YouTube); it only counts for multi-word
+                # tags, where the tag really is a name fragment.
+                if (norm == name or name in norm
+                        or (norm in name and len(norm.split()) >= 2)):
                     add("competitor_channel_tag",
                         f"tag {tag!r} uses competitor channel name "
                         f"{name!r}")
                     break
+
+        # -- hard exclusions: blocklist + another teacher's name ------------
+        for tag in tags:
+            reason = _block_reason(_norm(tag), ctx.cfg, ctx.teacher)
+            if reason:
+                add("blocked_tag",
+                    f"tag {tag!r} is excluded: {reason}")
 
         # -- relevance vs the detected topic ---------------------------------
         # Step 4's own deterministic relevance (the shared definition,

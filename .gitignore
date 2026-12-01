@@ -1,0 +1,15 @@
+venv/
+__pycache__/
+*.pyc
+
+# Secrets — NEVER commit these
+config/client_secrets.json
+config/tokens/
+config/service.env
+
+# Local state / data
+database/*.db
+approval-notified.json
+instinct-orders.jsonl
+instinct-status.txt
+instinct-last-report.txt
